@@ -448,9 +448,9 @@ line.
 
 ---
 
-## 21. The not-serious bit
+## 21. Other nonsense
 
-**Nothing in this section is legally binding.** Everything above it is.
+Though it is not legally binding, it is **morally binding.**
 
 - If you are reading this instead of studying for your exam tomorrow, we
   respect the commitment to procrastination, though we cannot be held liable
