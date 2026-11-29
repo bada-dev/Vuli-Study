@@ -8,8 +8,10 @@ ALL RIGHTS RESERVED
 """
 
 import hashlib
+import io
 import json
 import os
+import re
 import secrets
 import smtplib
 import threading
@@ -451,6 +453,19 @@ def purge_user(conn, username):
                      (username, username))
     except Exception:
         conn.rollback()
+    # Blocks go in both directions: theirs, and everyone else's of them. A
+    # block of a name that no longer exists would otherwise silently apply to
+    # whoever signs up under that name next.
+    conn.execute('DELETE FROM blocks WHERE blocker=? OR blocked=?', (username, username))
+    # Reports and data complaints are deliberately NOT deleted here. A report
+    # is evidence about something that happened, and deleting your account
+    # must not be a way to make a report about you disappear. Both are cleared
+    # by the retention job on their own schedule instead.
+    banned = conn.execute('SELECT is_banned FROM users WHERE username=?',
+                          (username,)).fetchone()
+    if banned and banned['is_banned']:
+        conn.execute('INSERT INTO banned_names (username, banned_at) VALUES (?,?)'
+                     ' ON CONFLICT (username) DO NOTHING', (username, int(time.time())))
     conn.execute('DELETE FROM users WHERE username=?', (username,))
 
 
@@ -498,6 +513,14 @@ def api_signup():
     problem = password_problem(password)
     if problem:
         return fail(problem)
+    # No consent object at all means an app from before this existed. It gets
+    # told to update rather than "confirm you are 13", which it has no screen for.
+    consent = data.get('consent')
+    if not isinstance(consent, dict):
+        return fail('Please update VuliStudy to create an account.', 426)
+    problem = _consent_problem(consent)
+    if problem:
+        return fail(problem)
 
     conn = get_db()
     try:
@@ -524,15 +547,21 @@ def api_signup():
                               colour=0xFF6B6B, ping=True)
             return fail('VuliStudy is currently full. Try again later.', 403)
 
-        if conn.execute('SELECT 1 FROM users WHERE username=?', (username,)).fetchone():
+        if conn.execute('SELECT 1 FROM users WHERE username=?', (username,)).fetchone() or \
+           conn.execute('SELECT 1 FROM banned_names WHERE username=?', (username,)).fetchone():
+            # A banned name reads as "taken" — which, as far as anyone else is
+            # concerned, it is.
             conn.commit()
             return fail('Username taken')
 
         now = int(time.time())
+        terms = legal.terms_version()
         conn.execute(
-            'INSERT INTO users (username, password_hash, created_at, last_active, is_active)'
-            ' VALUES (?,?,?,?,1)',
-            (username, hash_password(password), now, now))
+            'INSERT INTO users (username, password_hash, created_at, last_active, is_active,'
+            ' age_confirmed_at, terms_version, terms_accepted_at, show_global)'
+            ' VALUES (?,?,?,?,1,?,?,?,?)',
+            (username, hash_password(password), now, now,
+             now, terms, now if terms else 0, 1 if consent.get('show_global') else 0))
         ensure_economy_row(conn, username, now)
         token = issue_token(conn, username, device_id, data.get('platform', 'app'))
         secret = issue_device_secret(conn, username, device_id)
@@ -579,7 +608,8 @@ def api_login():
         secret = issue_device_secret(conn, username, device_id)
         conn.execute('UPDATE users SET last_active=?, is_active=1 WHERE username=?', (now, username))
         conn.commit()
-        return ok(token=token, device_secret=secret, state=state_of(conn, username))
+        return ok(token=token, device_secret=secret, state=state_of(conn, username),
+                  consent=consent_of(conn, username))
     finally:
         conn.close()
 
@@ -657,7 +687,8 @@ def api_me():
         conn.commit()
         # The inbox rides this poll rather than getting a loop of its own — the
         # app already asks for /me every 20 seconds while it is open.
-        return ok(state=state_of(conn, g.username), inbox=inbox_for(conn, g.username))
+        return ok(state=state_of(conn, g.username), inbox=inbox_for(conn, g.username),
+                  consent=consent_of(conn, g.username))
     finally:
         conn.close()
 
@@ -739,6 +770,55 @@ def _sniff_image(raw):
     return None
 
 
+AVATAR_MAX_PIXELS = 4096 * 4096   # judged from the header, before any decoding
+AVATAR_OUT_PX = 256               # the app sends 128px; this is headroom, not a target
+
+
+def _scrub_image(raw):
+    """Decode the picture and write a brand new JPEG from its pixels alone.
+
+    The magic-byte check proves WHAT the file is. It says nothing about what is
+    riding along inside it — and a phone photo carries EXIF, which on a phone
+    with location turned on includes GPS latitude and longitude. The app's own
+    canvas crop happens to drop that, but only the server can promise it:
+    anything talking to the API directly never goes near the canvas.
+
+    Rebuilding from raw pixels drops every metadata block there is (EXIF, XMP,
+    ICC, PNG text chunks), not only the ones somebody thought to list.
+
+    Raises ValueError for anything that will not decode cleanly.
+    """
+    from PIL import Image, ImageOps
+
+    try:
+        img = Image.open(io.BytesIO(raw))
+        # Only the header has been read at this point. A 60 KB file can still
+        # claim to be 50,000px square and expand to gigabytes once decoded, so
+        # the size is refused BEFORE a single pixel is unpacked.
+        if img.width * img.height > AVATAR_MAX_PIXELS:
+            raise ValueError('too many pixels')
+        img.load()
+        img = ImageOps.exif_transpose(img)   # honour the rotation, then forget it
+        if img.mode in ('RGBA', 'LA') or (img.mode == 'P' and 'transparency' in img.info):
+            rgba = img.convert('RGBA')
+            flat = Image.new('RGB', rgba.size, (255, 255, 255))
+            flat.paste(rgba, mask=rgba.getchannel('A'))
+            img = flat
+        else:
+            img = img.convert('RGB')
+        img.thumbnail((AVATAR_OUT_PX, AVATAR_OUT_PX))
+        # frombytes gives an image with an EMPTY info dict. Saving img itself
+        # would let Pillow carry an ICC profile or comment through on its own.
+        fresh = Image.frombytes('RGB', img.size, img.tobytes())
+        out = io.BytesIO()
+        fresh.save(out, format='JPEG', quality=88, optimize=True)
+        return out.getvalue()
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError('undecodable image') from exc
+
+
 @app.route('/api/v1/me/avatar', methods=['POST'])
 @app_auth
 def api_set_avatar():
@@ -770,6 +850,14 @@ def api_set_avatar():
     mime = _sniff_image(raw)
     if not mime:
         return fail('Only PNG, JPEG and WebP pictures are allowed')
+
+    # The sniff above decides whether it is allowed in at all. This decides
+    # what actually gets stored: new pixels, no metadata, always a JPEG.
+    try:
+        raw = _scrub_image(raw)
+    except ValueError:
+        return fail('That picture could not be read')
+    mime = 'image/jpeg'
 
     # Re-encode from the bytes we verified, so whatever the client claimed in
     # the header is discarded entirely.
@@ -832,6 +920,9 @@ def api_user_profile():
             (g.username, target, target, g.username)).fetchone()
         profile['friendship'] = fr['status'] if fr else None
         profile['is_self'] = (target == g.username)
+        # Only ever whether YOU blocked THEM. Whether they blocked you is never
+        # sent — telling someone they were blocked is how blocks turn into fights.
+        profile['blocked_by_me'] = is_blocked(conn, g.username, target)
         return ok(profile=profile)
     finally:
         conn.close()
@@ -1095,17 +1186,21 @@ def api_leaderboard():
                    FROM users u
                    LEFT JOIN weekly_study w ON u.username=w.username AND w.week_start=?
                    LEFT JOIN economy e ON e.username=u.username
-                   WHERE u.is_active=1 AND u.is_banned=0
+                   WHERE u.is_active=1 AND u.is_banned=0 AND u.show_global=1
                    ORDER BY weekly_minutes DESC, u.total_minutes DESC LIMIT 20''',
                 (economy.week_start_ts(g.now),)).fetchall()
         else:
+            # show_global: the global boards are opt-in (Children's Code, high
+            # privacy by default). A stranger seeing your name, streak and study
+            # time is exactly the "profiling by default" the code says not to do.
+            # The friends board above is untouched — those are people you chose.
             rows = conn.execute(
                 '''SELECT u.username, u.total_minutes, u.streak, u.reborns,
                           u.equipped_cosmetic, u.active_background, u.character_width,
                           u.is_premium, COALESCE(e.happiness,100) AS happiness
                    FROM users u
                    LEFT JOIN economy e ON e.username=u.username
-                   WHERE u.is_active=1 AND u.is_banned=0
+                   WHERE u.is_active=1 AND u.is_banned=0 AND u.show_global=1
                    ORDER BY u.total_minutes DESC LIMIT 20''').fetchall()
 
         # The caller's OWN position, whatever it is. Without this the app can
@@ -1122,6 +1217,9 @@ def api_leaderboard():
 
 def my_rank(conn, period):
     """{rank, minutes, total} for g.username, or None if they aren't ranked."""
+    vis = conn.execute('SELECT show_global FROM users WHERE username=?',
+                       (g.username,)).fetchone()
+    hidden = not (vis and vis['show_global'])
     if period == 'weekly':
         ws = economy.week_start_ts(g.now)
         row = conn.execute(
@@ -1131,7 +1229,8 @@ def my_rank(conn, period):
         ahead = conn.execute(
             '''SELECT COUNT(*) AS c FROM users u
                LEFT JOIN weekly_study w ON u.username=w.username AND w.week_start=?
-               WHERE u.is_active=1 AND u.is_banned=0 AND COALESCE(w.minutes,0) > ?''',
+               WHERE u.is_active=1 AND u.is_banned=0 AND u.show_global=1
+                 AND COALESCE(w.minutes,0) > ?''',
             (ws, mine)).fetchone()['c']
     else:
         row = conn.execute('SELECT total_minutes AS m, is_active, is_banned FROM users'
@@ -1141,10 +1240,14 @@ def my_rank(conn, period):
         mine = row['m'] or 0
         ahead = conn.execute(
             'SELECT COUNT(*) AS c FROM users WHERE is_active=1 AND is_banned=0'
-            ' AND total_minutes > ?', (mine,)).fetchone()['c']
+            ' AND show_global=1 AND total_minutes > ?', (mine,)).fetchone()['c']
 
     total = conn.execute('SELECT COUNT(*) AS c FROM users WHERE is_active=1'
-                         ' AND is_banned=0').fetchone()['c']
+                         ' AND is_banned=0 AND show_global=1').fetchone()['c']
+    # Someone hidden from the board still gets told where they WOULD be, and
+    # counted in the total so that place makes sense. Nobody else sees it.
+    if hidden:
+        total += 1
 
     # Placeholders are visible on the board, so they have to be counted here as
     # well. Leaving them out is what makes them obvious: you would be shown as
@@ -1161,7 +1264,8 @@ def my_rank(conn, period):
     ahead += g_ahead
     total += g_total
 
-    return {'username': g.username, 'rank': ahead + 1, 'minutes': mine, 'total': total}
+    return {'username': g.username, 'rank': ahead + 1, 'minutes': mine, 'total': total,
+            'hidden': hidden}
 
 
 @app.route('/api/v1/users/stats', methods=['POST'])
@@ -1254,6 +1358,10 @@ def api_chat_add_member():
             return fail('Only the owner can add members', 403)
         if not conn.execute('SELECT 1 FROM users WHERE username=?', (new_member,)).fetchone():
             return fail('User not found — username is case-sensitive')
+        # Anyone can be added to a chat without being asked, which makes this
+        # the one door a block most needs to hold shut. Either direction refuses.
+        if is_blocked(conn, g.username, new_member) or is_blocked(conn, new_member, g.username):
+            return fail('You cannot add this user')
         if conn.execute('SELECT COUNT(*) c FROM chat_members WHERE chat_id=?',
                         (chat_id,)).fetchone()['c'] >= 30:
             return fail('Chat is full (30 members max)')
@@ -1283,9 +1391,13 @@ def api_chat_messages():
     try:
         if not _is_member(conn, chat_id, g.username):
             return fail('Not a member', 403)
+        # Messages from people you blocked are filtered out for YOU only. Other
+        # members still see them, which is right: your block is not a ban.
         rows = conn.execute(
             'SELECT id, username, message, timestamp FROM chat_messages'
-            ' WHERE chat_id=? AND id>? ORDER BY id ASC LIMIT 80', (chat_id, since)).fetchall()
+            ' WHERE chat_id=? AND id>?'
+            ' AND username NOT IN (SELECT blocked FROM blocks WHERE blocker=?)'
+            ' ORDER BY id ASC LIMIT 80', (chat_id, since, g.username)).fetchall()
         return ok(messages=[dict(r) for r in rows])
     finally:
         conn.close()
@@ -1485,6 +1597,12 @@ def api_friend_request():
     try:
         if not conn.execute('SELECT 1 FROM users WHERE username=?', (to_user,)).fetchone():
             return fail('User not found')
+        if is_blocked(conn, g.username, to_user):
+            return fail('You have blocked this user. Unblock them first.')
+        if is_blocked(conn, to_user, g.username):
+            # Same words as a name that does not exist, so a block cannot be
+            # discovered by probing for it.
+            return fail('User not found')
         existing = conn.execute(
             '''SELECT id, status FROM friend_requests
                WHERE (from_user=? AND to_user=?) OR (from_user=? AND to_user=?)''',
@@ -1584,6 +1702,429 @@ def api_friend_remove():
         return ok()
     finally:
         conn.close()
+
+
+# ===========================================================================
+# Safety — report and block
+#
+# The Terms promise a Report button, and a chat app used mostly by children
+# with no way to report anything is the single biggest thing the Online Safety
+# Act cares about. Blocking is the other half: a report is for me to act on
+# later, a block is for the person being bothered to act on NOW.
+# ===========================================================================
+def is_blocked(conn, blocker, blocked):
+    return conn.execute('SELECT 1 FROM blocks WHERE blocker=? AND blocked=?',
+                        (blocker, blocked)).fetchone() is not None
+
+
+# key -> (what the console shows, urgent?)
+# Urgent ones ping AND email you. Everything else waits quietly in the console,
+# for the same reason non-fatal errors do: a channel that pings for every
+# "they called me a name" is a channel you stop reading — and then miss the
+# one about a child in danger.
+REPORT_CATEGORIES = {
+    'child_safety':  ('A child may be at risk', True),
+    'self_harm':     ('Self-harm or suicide', True),
+    'violence':      ('Threats or violence', True),
+    'harassment':    ('Bullying or harassment', False),
+    'sexual':        ('Sexual content', False),
+    'hate':          ('Hate', False),
+    'personal_info': ('Sharing private information', False),
+    'scam':          ('Scam or spam', False),
+    'impersonation': ('Pretending to be someone else', False),
+    'other':         ('Something else', False),
+}
+REPORT_KINDS = ('message', 'chat', 'user')
+
+
+def _add_block(conn, blocker, blocked):
+    conn.execute('INSERT INTO blocks (blocker, blocked, created_at) VALUES (?,?,?)'
+                 ' ON CONFLICT (blocker, blocked) DO NOTHING', (blocker, blocked, g.now))
+    # Friendship and any pending request end with the block, in both directions.
+    conn.execute('DELETE FROM friend_requests WHERE (from_user=? AND to_user=?)'
+                 ' OR (from_user=? AND to_user=?)', (blocker, blocked, blocked, blocker))
+    # If you OWN a chat they are in, they leave it. Owners are the only ones who
+    # can add people, so the owner blocking someone is the owner saying "not here".
+    conn.execute('DELETE FROM chat_members WHERE username=? AND chat_id IN'
+                 ' (SELECT id FROM chats WHERE owner=?)', (blocked, blocker))
+
+
+@app.route('/api/v1/reports', methods=['POST'])
+@app_auth
+def api_report():
+    d = body()
+    kind = (d.get('kind') or '').strip()
+    category = (d.get('category') or '').strip()
+    details = (d.get('details') or '').strip()[:1000]
+    if kind not in REPORT_KINDS:
+        return fail('Invalid report')
+    if category not in REPORT_CATEGORIES:
+        return fail('Pick what the problem is')
+
+    conn = get_db()
+    try:
+        chat_id, message_id, target = None, None, None
+
+        if kind == 'message':
+            try:
+                message_id = int(d.get('message_id') or 0)
+            except (TypeError, ValueError):
+                message_id = 0
+            msg = conn.execute('SELECT id, chat_id, username, message, timestamp'
+                               ' FROM chat_messages WHERE id=?', (message_id,)).fetchone()
+            # Membership is checked against the MESSAGE's chat, not one the
+            # caller names — otherwise a report is a way to read any chat.
+            if not msg or not _is_member(conn, msg['chat_id'], g.username):
+                return fail('Message not found', 404)
+            chat_id, target = msg['chat_id'], msg['username']
+            chat = conn.execute('SELECT name FROM chats WHERE id=?', (chat_id,)).fetchone()
+            evidence = {'message': msg['message'], 'sent_at': msg['timestamp'],
+                        'author': msg['username'], 'chat': chat['name'] if chat else ''}
+
+        elif kind == 'chat':
+            chat_id = (d.get('chat_id') or '').strip()
+            if not chat_id or not _is_member(conn, chat_id, g.username):
+                return fail('Chat not found', 404)
+            chat = conn.execute('SELECT name, owner FROM chats WHERE id=?', (chat_id,)).fetchone()
+            if not chat:
+                return fail('Chat not found', 404)
+            target = chat['owner']
+            recent = conn.execute('SELECT id, username, message, timestamp FROM chat_messages'
+                                  ' WHERE chat_id=? ORDER BY id DESC LIMIT 30',
+                                  (chat_id,)).fetchall()
+            members = conn.execute('SELECT username FROM chat_members WHERE chat_id=?',
+                                   (chat_id,)).fetchall()
+            evidence = {'chat': chat['name'], 'owner': chat['owner'],
+                        'members': [m['username'] for m in members],
+                        'last_messages': [dict(r) for r in reversed(recent)]}
+
+        else:  # user
+            target = (d.get('username') or '').strip()
+            row = conn.execute('SELECT username, created_at, avatar FROM users WHERE username=?',
+                               (target,)).fetchone()
+            if not row:
+                return fail('User not found', 404)
+            # The picture is copied too: "their profile picture is disgusting"
+            # is a common report, and they can change it the second they notice.
+            evidence = {'username': row['username'], 'joined': row['created_at'],
+                        'avatar': row['avatar'] or ''}
+
+        if target == g.username:
+            return fail('You cannot report yourself')
+
+        # Reporting the same thing twice is not two reports. Answer as if it
+        # worked so a worried user is not told off for pressing it again.
+        dup = conn.execute(
+            "SELECT id FROM reports WHERE reporter=? AND kind=? AND status='open'"
+            " AND COALESCE(message_id,0)=? AND COALESCE(chat_id,'')=? AND COALESCE(target_user,'')=?",
+            (g.username, kind, message_id or 0, chat_id or '', target or '')).fetchone()
+        if dup:
+            if d.get('block') and target:
+                _add_block(conn, g.username, target)
+            conn.commit()
+            return ok(report_id=dup['id'], duplicate=True)
+
+        if rate_limit(conn, f'report:{g.username}', limit=10, window=3600):
+            conn.commit()
+            return fail('You have sent a lot of reports. Try again in a while.', 429)
+
+        row = conn.execute(
+            'INSERT INTO reports (reporter, target_user, kind, category, chat_id, message_id,'
+            ' evidence, details, created_at) VALUES (?,?,?,?,?,?,?,?,?) RETURNING id',
+            (g.username, target, kind, category, chat_id, message_id,
+             json.dumps(evidence), details, g.now)).fetchone()
+        if d.get('block') and target:
+            _add_block(conn, g.username, target)
+        conn.commit()
+
+        label, urgent = REPORT_CATEGORIES[category]
+        # Never the content and never the names: this goes to Discord and to
+        # email, neither of which is somewhere a child's report should be copied.
+        fields = [('Report', f"#{row['id']}", True), ('Category', label, True),
+                  ('Type', kind, True), ('Next', 'Console → Reports', False)]
+        if urgent:
+            alert_async(ALERT_HOOK, 'REPORT · URGENT', fields, colour=0xFF0000, ping=True)
+        else:
+            notify_async(ALERT_HOOK, 'REPORT · new', fields, colour=0xFFA502, ping=False)
+        return ok(report_id=row['id'])
+    finally:
+        conn.close()
+
+
+@app.route('/api/v1/blocks/add', methods=['POST'])
+@app_auth
+def api_block_add():
+    target = (body().get('username') or '').strip()
+    if not target or target == g.username:
+        return fail('Invalid user')
+    conn = get_db()
+    try:
+        if not conn.execute('SELECT 1 FROM users WHERE username=?', (target,)).fetchone():
+            return fail('User not found', 404)
+        if rate_limit(conn, f'block:{g.username}', limit=30, window=3600):
+            conn.commit()
+            return fail('Slow down a moment.', 429)
+        _add_block(conn, g.username, target)
+        conn.commit()
+        return ok()
+    finally:
+        conn.close()
+
+
+@app.route('/api/v1/blocks/remove', methods=['POST'])
+@app_auth
+def api_block_remove():
+    target = (body().get('username') or '').strip()
+    conn = get_db()
+    try:
+        conn.execute('DELETE FROM blocks WHERE blocker=? AND blocked=?', (g.username, target))
+        conn.commit()
+        return ok()
+    finally:
+        conn.close()
+
+
+@app.route('/api/v1/blocks/list', methods=['POST'])
+@app_auth
+def api_block_list():
+    conn = get_db()
+    try:
+        rows = conn.execute('SELECT blocked, created_at FROM blocks WHERE blocker=?'
+                            ' ORDER BY created_at DESC', (g.username,)).fetchall()
+        return ok(blocked=[{'username': r['blocked'], 'since': r['created_at']} for r in rows])
+    finally:
+        conn.close()
+
+
+# ===========================================================================
+# Terms, privacy and the 13+ confirmation
+#
+# Recorded against the account, not just shown. "The app had a checkbox" is
+# not evidence of anything; "this account confirmed 13+ and accepted Terms 1.0
+# at this exact second" is.
+# ===========================================================================
+import legal  # noqa: E402
+
+
+def consent_of(conn, username):
+    row = conn.execute('SELECT terms_version, age_confirmed_at, show_global FROM users'
+                       ' WHERE username=?', (username,)).fetchone()
+    current = legal.terms_version()
+    if not row:
+        return {'needed': False, 'terms_version': current}
+    accepted = row['terms_version'] or ''
+    age_ok = bool(row['age_confirmed_at'])
+    return {
+        # True sends the app to the consent screen and keeps it there. Only
+        # two things trip it: never confirmed 13+, or Terms changed since.
+        'needed': (not age_ok) or bool(current and accepted != current),
+        'age_confirmed': age_ok,
+        'terms_version': current,
+        'accepted_version': accepted,
+        'show_global': bool(row['show_global']),
+    }
+
+
+def _consent_problem(consent):
+    """None if this consent is good enough to create or keep an account."""
+    if not isinstance(consent, dict) or consent.get('age_confirmed') is not True:
+        return 'You need to confirm you are 13 or over.'
+    current = legal.terms_version()
+    if current and str(consent.get('terms_version') or '') != current:
+        return 'Please read and accept the Terms of Use and Privacy Notice.'
+    return None
+
+
+@app.route('/api/v1/legal', methods=['GET'])
+def api_legal():
+    """No auth: it is shown on the signup screen, before an account exists."""
+    terms, privacy = legal.document('terms'), legal.document('privacy')
+    current = legal.terms_version()
+    return ok(terms_version=current,
+              terms_html=terms['html'] if current else '',
+              privacy_html=privacy['html'] if current else '')
+
+
+@app.route('/legal/terms')
+def legal_terms_page():
+    return legal.page('terms'), 200, {'Content-Type': 'text/html; charset=utf-8'}
+
+
+@app.route('/legal/privacy')
+def legal_privacy_page():
+    return legal.page('privacy'), 200, {'Content-Type': 'text/html; charset=utf-8'}
+
+
+@app.route('/api/v1/me/consent', methods=['POST'])
+@app_auth
+def api_me_consent():
+    d = body()
+    problem = _consent_problem(d)
+    if problem:
+        return fail(problem)
+    conn = get_db()
+    try:
+        current = legal.terms_version()
+        conn.execute(
+            'UPDATE users SET age_confirmed_at = CASE WHEN age_confirmed_at > 0'
+            ' THEN age_confirmed_at ELSE ? END, terms_version=?,'
+            ' terms_accepted_at = CASE WHEN ? = \'\' THEN terms_accepted_at ELSE ? END'
+            ' WHERE username=?',
+            (g.now, current, current, g.now, g.username))
+        if 'show_global' in d:
+            conn.execute('UPDATE users SET show_global=? WHERE username=?',
+                         (1 if d.get('show_global') else 0, g.username))
+        conn.commit()
+        return ok(consent=consent_of(conn, g.username))
+    finally:
+        conn.close()
+
+
+@app.route('/api/v1/me/privacy', methods=['POST'])
+@app_auth
+def api_me_privacy():
+    d = body()
+    conn = get_db()
+    try:
+        if 'show_global' in d:
+            conn.execute('UPDATE users SET show_global=? WHERE username=?',
+                         (1 if d.get('show_global') else 0, g.username))
+        conn.commit()
+        return ok(consent=consent_of(conn, g.username))
+    finally:
+        conn.close()
+
+
+# ===========================================================================
+# Data protection complaints — Data (Use and Access) Act 2025
+#
+# In force since 19 June 2026. The duty is: give people a way to complain
+# about how their data is handled, acknowledge it within 30 days, look into
+# it, and tell them the outcome. The acknowledgement is sent the moment it
+# arrives, so the 30 days can never be missed by me being busy.
+# ===========================================================================
+ICO_COMPLAINT_URL = 'https://ico.org.uk/make-a-complaint/'
+
+
+@app.route('/api/v1/complaints', methods=['POST'])
+@app_auth
+def api_complaint():
+    d = body()
+    text = (d.get('body') or d.get('message') or '').strip()
+    contact = (d.get('contact') or '').strip()[:120]
+    if not 20 <= len(text) <= 4000:
+        return fail('Write between 20 and 4000 characters.')
+    conn = get_db()
+    try:
+        if rate_limit(conn, f'complaint:{g.username}', limit=3, window=86400):
+            conn.commit()
+            return fail('You have sent several complaints today. I will reply to those first.', 429)
+        row = conn.execute(
+            'INSERT INTO data_complaints (username, contact, body, created_at, acknowledged_at)'
+            ' VALUES (?,?,?,?,?) RETURNING id',
+            (g.username, contact, text, g.now, g.now)).fetchone()
+        ref = f"DP-{row['id']}"
+        conn.execute(
+            'INSERT INTO inbox (username, body, created_at) VALUES (?,?,?)',
+            (g.username,
+             f'Your data protection complaint has been received (reference {ref}). '
+             'I will look into it and reply here with what I found and what I did '
+             'about it. If you are not happy with the outcome, you can complain to '
+             f'the Information Commissioner\'s Office: {ICO_COMPLAINT_URL}',
+             g.now))
+        conn.commit()
+        alert_async(ALERT_HOOK, 'DATA COMPLAINT · new',
+                    [('Reference', ref, True),
+                     ('Deadline', 'Acknowledged automatically. Reply with the outcome.', False),
+                     ('Next', 'Console → Complaints', False)],
+                    colour=0xFF6B6B, ping=True)
+        return ok(reference=ref)
+    finally:
+        conn.close()
+
+
+# ===========================================================================
+# Retention — makes §6 of the Privacy Notice true
+#
+# A retention period that nothing enforces is a false statement in a legal
+# document. Each line here is one row of that table; change one and change
+# the other.
+#
+# Runs once a day. Every gunicorn worker starts the thread, and the shared
+# rate_limits row means only the first one to wake each day does the work.
+# Each table commits on its own so one failure cannot undo the rest.
+# ===========================================================================
+DAY = 86400
+RETENTION = [
+    # (table, timestamp column, keep for days, extra condition)
+    ('chat_messages',    'timestamp',    730,  ''),
+    ('nonces',           'seen_at',      30,   ''),
+    ('rate_limits',      'window_start', 30,   ''),
+    ('processed_events', 'processed_at', 30,   ''),
+    ('admin_audit',      'at',           365,  ''),
+    ('app_errors',       'created_at',   90,   ''),
+    ('reports',          'created_at',   365,  " AND status <> 'open'"),
+    ('data_complaints',  'closed_at',    1095, " AND status = 'closed' AND closed_at > 0"),
+    ('banned_names',     'banned_at',    1095, ''),
+]
+RETENTION_FIRST_RUN = int(os.environ.get('RETENTION_FIRST_RUN') or 600)
+
+
+def run_retention(conn):
+    import base64
+    now = int(time.time())
+    removed = {}
+    for table, col, days, extra in RETENTION:
+        try:
+            cur = conn.execute(f'DELETE FROM {table} WHERE {col} < ?{extra}',
+                               (now - days * DAY,))
+            removed[table] = cur.rowcount
+            conn.commit()
+        except Exception as exc:
+            conn.rollback()
+            app.logger.warning('retention %s failed: %s', table, exc)
+
+    # One-off: avatars uploaded before the server started scrubbing them still
+    # carry whatever metadata the phone put in. Rebuild each one once.
+    if setting(conn, 'avatar_scrub_v1') != '1':
+        fixed = 0
+        rows = conn.execute("SELECT username, avatar FROM users WHERE avatar LIKE 'data:%'").fetchall()
+        for r in rows:
+            try:
+                raw = base64.b64decode(r['avatar'].split(',', 1)[1])
+                clean = 'data:image/jpeg;base64,' + base64.b64encode(_scrub_image(raw)).decode('ascii')
+            except Exception:
+                clean = None      # unreadable: remove it rather than keep serving it
+            conn.execute('UPDATE users SET avatar=? WHERE username=?', (clean, r['username']))
+            fixed += 1
+        conn.execute("INSERT INTO settings (key, value) VALUES ('avatar_scrub_v1', '1')"
+                     ' ON CONFLICT (key) DO UPDATE SET value=excluded.value')
+        conn.commit()
+        removed['avatars_rescrubbed'] = fixed
+    return removed
+
+
+def _retention_loop():
+    time.sleep(RETENTION_FIRST_RUN)
+    while True:
+        try:
+            conn = get_db()
+            try:
+                # Doubles as a lock across workers, the same way alert:maxacc does.
+                if not rate_limit(conn, 'job:retention', limit=1, window=DAY):
+                    conn.commit()
+                    result = run_retention(conn)
+                    app.logger.info('retention: %s', result)
+                else:
+                    conn.commit()
+            finally:
+                conn.close()
+        except Exception as exc:
+            app.logger.warning('retention job failed: %s', exc)
+        time.sleep(3 * 3600)
+
+
+threading.Thread(target=_retention_loop, daemon=True).start()
 
 
 # ===========================================================================
@@ -2092,15 +2633,22 @@ def api_feedback_cooldown():
 OPENROUTER_URL = 'https://openrouter.ai/api/v1/chat/completions'
 
 
-def call_ai(api_key, prompt, system_prompt=None):
+def call_ai(api_key, prompt, system_prompt=None, agent=False):
     api_key = (api_key or '').strip().strip('"').strip("'")
     if not api_key:
         raise ValueError('No API key')
 
+    # 2026-11-22: z-ai/glm-5.2:free is gone from OpenRouter (476 models listed,
+    # the :free variant is not one of them), which left the chain three deep —
+    # exactly the free-tier deprecation described above. Replaced with the
+    # paid flash model from the same family: $0.15 in / $0.50 out per million
+    # tokens, between Gemini Flash Lite and DeepSeek. Free endpoints often
+    # require allowing training on prompts, which is switched off on this
+    # account, so a :free entry here could be refused even when it exists.
     models = ["google/gemini-2.5-flash-lite",
               "deepseek/deepseek-v3.2",
               "anthropic/claude-haiku-4.5",
-              "z-ai/glm-5.2:free"]
+              "z-ai/glm-5.3-flash"]
 
     default_system = (
         "Your name is VuliAi. You are VuliAi — the personal study coach AI inside the "
@@ -2119,7 +2667,9 @@ def call_ai(api_key, prompt, system_prompt=None):
     for model in models:
         payload = json.dumps({
             "model": model,
-            "max_tokens": 420,
+            # Agent replies carry command lines on top of the text, so they get
+            # room for them. Still well under a penny a reply.
+            "max_tokens": 700 if agent else 420,
             "messages": [
                 {"role": "system", "content": system_prompt or default_system},
                 {"role": "user", "content": prompt},
@@ -2151,6 +2701,10 @@ def call_ai(api_key, prompt, system_prompt=None):
                 if not content:
                     last_error = RuntimeError(f'Empty reply from {model}')
                     continue
+                if agent:
+                    # Trimmed by the caller AFTER the command lines are taken
+                    # out — cutting here could chop a command in half.
+                    return content
                 if len(content) > 1250:
                     cut = content[:1250]
                     sp = cut.rfind(' ')
@@ -2167,6 +2721,275 @@ def call_ai(api_key, prompt, system_prompt=None):
             continue
 
     raise last_error or RuntimeError('OpenRouter request failed for all models')
+
+
+# ===========================================================================
+# VuliAi Agent — the AI can do things now, not just talk
+#
+# When it wants to act, it writes a line of its own:
+#     [{"do":"add_task","title":"Revise chemistry","due":"2026-12-02"}]
+# Square brackets around curly braces is the whole format. It is a one-item
+# JSON array, so it parses with json.loads instead of guesswork. Those lines are
+# taken out here, checked against the lists below, and sent to the app
+# separately as `actions`. The student only ever sees the text.
+#
+# Everything it can touch lives on the phone: tasks, the Alarms & Timers centre
+# and settings. The server can't do any of it. It can only hand the app a
+# checked list, and the app does each one with an Undo button next to it.
+# Checking here AND in the app means a model that invents a command, or a
+# student who talks it into one, gets nothing the app wouldn't allow anyway.
+#
+# Deliberately missing: deleting anything; the study session itself (start,
+# stop, the stopwatch — earning coins stays a human tap); the shop; messaging
+# other people; and every privacy or account setting (leaderboard visibility,
+# the VuliStudy+ badge, consent, logout, password, deleting the account). Under
+# the Children's Code those have to be the student's own tap.
+#
+# Old apps don't send `agent`, so they get exactly the prompt they always got.
+# ===========================================================================
+AGENT_MAX_ACTIONS = 8
+
+# name: ('bool',) | ('int', min, max) | ('choice', options). Mirrored in the app
+# (AGENT_SETTINGS in index.html) — change both together.
+AGENT_SETTINGS = {
+    'sound':              ('bool',),
+    'volume':             ('int', 0, 100),
+    'notify_session_end': ('bool',),
+    'notify_inactive':    ('bool',),
+    'notify_after_days':  ('int', 1, 30),
+    'auto_start_breaks':  ('bool',),
+    'buddy_sleeps':       ('bool',),
+    'late_night_confirm': ('bool',),
+    'reduce_motion':      ('bool',),
+    'text_colour':        ('choice', ('auto', 'black', 'white', 'grey')),
+    'menu_opacity':       ('int', 0, 50),
+    'focus_minutes':      ('int', 5, 500),
+    'break_minutes':      ('int', 1, 500),
+    'royalty_background': ('bool',),
+    'ai_greeting':        ('bool',),
+}
+
+# A command can sit on its own line or, when a model gets sloppy, inside one.
+# Objects here are flat, so "no square brackets inside" is enough to find them.
+_AGENT_CMD = re.compile(r'\[\s*\{[^\[\]]*\}\s*\]')
+_AGENT_DATE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
+_AGENT_HHMM = re.compile(r'^([01]\d|2[0-3]):[0-5]\d$')
+_AGENT_ID = re.compile(r'^[A-Za-z0-9-]{1,40}$')
+_LOCAL_NOW = re.compile(r'^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$')
+_TZ_NAME = re.compile(r'^[A-Za-z_/+\-0-9]{1,40}$')
+
+
+def _agent_text(value, limit):
+    # One line, no angle brackets: task titles end up in the to-do list, and
+    # nothing a model writes should ever be able to become HTML there.
+    text = ' '.join(str(value or '').split()).replace('<', '').replace('>', '')
+    return text[:limit]
+
+
+def _agent_int(value):
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def _agent_bool(value):
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str) and value.strip().lower() in ('true', 'on', 'yes'):
+        return True
+    if isinstance(value, str) and value.strip().lower() in ('false', 'off', 'no'):
+        return False
+    return None
+
+
+def clean_agent_action(a):
+    """One command from the model -> a dict the app can trust, or None."""
+    if not isinstance(a, dict):
+        return None
+    do = str(a.get('do') or '').strip().lower()
+
+    if do == 'add_task':
+        title = _agent_text(a.get('title'), 80)
+        if not title:
+            return None
+        out = {'do': do, 'title': title}
+        desc = _agent_text(a.get('description'), 300)
+        if desc:
+            out['description'] = desc
+        due = str(a.get('due') or '')
+        if _AGENT_DATE.match(due):
+            out['due'] = due
+        return out
+
+    if do in ('edit_task', 'complete_task', 'stop_timer'):
+        tid = str(a.get('id') or '')
+        if not _AGENT_ID.match(tid):
+            return None
+        out = {'do': do, 'id': tid}
+        if do != 'edit_task':
+            return out
+        if a.get('title'):
+            title = _agent_text(a.get('title'), 80)
+            if title:
+                out['title'] = title
+        if 'description' in a:
+            out['description'] = _agent_text(a.get('description'), 300)
+        if 'due' in a:
+            due = str(a.get('due') or '')
+            if not due:
+                out['due'] = None              # clears the deadline
+            elif _AGENT_DATE.match(due):
+                out['due'] = due
+        return out if len(out) > 2 else None
+
+    if do == 'timer':
+        minutes = _agent_int(a.get('minutes'))
+        if not minutes or not 1 <= minutes <= 720:
+            return None
+        return {'do': do, 'minutes': minutes, 'label': _agent_text(a.get('label'), 30)}
+
+    if do == 'alarm':
+        at = str(a.get('time') or '').strip()
+        if not _AGENT_HHMM.match(at):
+            return None
+        repeat = str(a.get('repeat') or 'once').strip().lower()
+        if repeat not in ('once', 'daily', 'weekly'):
+            repeat = 'once'
+        return {'do': do, 'time': at, 'repeat': repeat,
+                'label': _agent_text(a.get('label'), 30)}
+
+    if do == 'setting':
+        name = str(a.get('setting') or '').strip().lower()
+        spec = AGENT_SETTINGS.get(name)
+        if not spec:
+            return None
+        raw = a.get('state', a.get('value'))
+        if spec[0] == 'bool':
+            value = _agent_bool(raw)
+        elif spec[0] == 'int':
+            value = _agent_int(raw)
+            if value is not None:
+                value = max(spec[1], min(spec[2], value))
+        else:
+            value = str(raw or '').strip().lower()
+            value = value if value in spec[1] else None
+        if value is None:
+            return None
+        return {'do': do, 'setting': name, 'state': value}
+
+    return None
+
+
+def split_agent_reply(content):
+    """Takes the commands out of a reply. Returns (text, actions)."""
+    actions, keep = [], []
+    for line in (content or '').splitlines():
+        if re.fullmatch(r'\s*```\w*\s*', line):
+            continue                  # a code fence some models wrap commands in
+        found = _AGENT_CMD.findall(line)
+        if not found:
+            keep.append(line)
+            continue
+        for cmd in found:
+            try:
+                parsed = json.loads(cmd)
+            except ValueError:
+                continue              # malformed: dropped, and never shown either
+            for item in parsed if isinstance(parsed, list) else []:
+                act = clean_agent_action(item)
+                if act and len(actions) < AGENT_MAX_ACTIONS:
+                    actions.append(act)
+        rest = re.sub(r' {2,}', ' ', _AGENT_CMD.sub('', line)).strip()
+        if rest.strip('`').strip():
+            keep.append(rest)
+    text = '\n'.join(keep).strip()
+    if len(text) > 1250:
+        cut = text[:1250]
+        sp = cut.rfind(' ')
+        text = (cut[:sp] if sp > 1000 else cut).rstrip()
+    return text, actions
+
+
+def _agent_prompt_block(study):
+    """What the agent can do, and the state it needs to do it with."""
+    lines = []
+    for t in (study.get('tasks') or [])[:20]:
+        if not isinstance(t, dict) or not _AGENT_ID.match(str(t.get('id') or '')):
+            continue
+        due = str(t.get('due') or '')
+        lines.append(f"- {t['id']} | {_agent_text(t.get('text'), 120)!r} | "
+                     f"{'due ' + due if _AGENT_DATE.match(due) else 'no deadline'} | "
+                     f"{'done' if t.get('done') else 'open'}")
+    tasks = '\n'.join(lines) or '(none)'
+
+    lines = []
+    for al in (study.get('alarms') or [])[:10]:
+        if not isinstance(al, dict) or not _AGENT_ID.match(str(al.get('id') or '')):
+            continue
+        lines.append(f"- {al['id']} | {'timer' if al.get('type') == 'timer' else 'alarm'} | "
+                     f"{_agent_text(al.get('label'), 30) or 'no label'} | "
+                     f"goes off {_agent_text(al.get('at'), 20)} | {_agent_text(al.get('repeat'), 8)}")
+    alarms = '\n'.join(lines) or '(none)'
+
+    current = study.get('settings') if isinstance(study.get('settings'), dict) else {}
+    shown = ', '.join(f'{k}={_agent_text(current[k], 10)}' for k in AGENT_SETTINGS if k in current)
+
+    names = ', '.join(
+        f"{k} ({'true/false' if s[0] == 'bool' else f'{s[1]}-{s[2]}' if s[0] == 'int' else '/'.join(s[1])})"
+        for k, s in AGENT_SETTINGS.items())
+
+    return f"""
+
+AGENT MODE. You are the VuliAi Agent: as well as writing to the student, you can DO things in their app.
+To do something, write a command on its own new line in exactly this form (a JSON object inside square brackets):
+[{{"do":"add_task","title":"Revise chemistry topic 4","due":"2026-12-02"}}]
+The commands:
+- add_task: title (max 80 characters), optional description, optional due (YYYY-MM-DD).
+- edit_task: id (from their task list below), plus any of title, description, due.
+- complete_task: id. Only when the student says they have actually finished it.
+- timer: minutes (1-720), optional label (max 30 characters). A countdown in their Alarms & Timers centre.
+- alarm: time (HH:MM, 24-hour, their local time), optional repeat (once, daily or weekly), optional label.
+- stop_timer: id (from their alarms list below).
+- setting: setting (one of the names below) and state, e.g. [{{"do":"setting","setting":"sound","state":false}}]
+Settings you may change: {names}.
+Agent rules:
+- Act when the student asks you to, or when it plainly helps (for example, turning your plan into tasks with real dates). Don't do things nobody wanted.
+- Use only ids from the lists below. Never invent one.
+- You CANNOT delete anything, start or stop a study session or stopwatch, use the shop, message anyone, or change privacy or account settings. If asked, tell them where to do it themselves.
+- At most {AGENT_MAX_ACTIONS} commands. Put every command line at the very end of your reply, after all of your text and after any quote.
+- Command lines are hidden from the student, so say in your text, briefly, what you did. Each one gets an Undo button.
+- Command lines do not count towards the character limit.
+
+Their tasks (id | task | deadline | status):
+{tasks}
+
+Their alarms and timers (id | type | label | goes off | repeat):
+{alarms}
+
+Their current settings: {shown or 'unknown'}"""
+
+
+def _student_local_now(data, tz_offset, now_ts):
+    """The student's own date and time, e.g. 'Sunday 2026-11-29 18:42'.
+
+    The phone's clock is the best answer, so it's asked for (and shape-checked,
+    because it's going into a prompt). An older app doesn't send it, so the
+    server works it out from the stored UTC offset instead."""
+    from datetime import datetime, timedelta, timezone as _tz
+    raw = str(data.get('localNow') or '')
+    tz = str(data.get('clientTimezone') or '')
+    tz = f' ({tz})' if _TZ_NAME.match(tz) else ''
+    if _LOCAL_NOW.match(raw):
+        try:
+            return datetime.strptime(raw, '%Y-%m-%d %H:%M').strftime('%A %Y-%m-%d %H:%M') + tz
+        except ValueError:
+            pass
+    offset = max(-720, min(840, int(tz_offset or 0)))
+    local = datetime.fromtimestamp(now_ts, tz=_tz.utc) + timedelta(minutes=offset)
+    return local.strftime('%A %Y-%m-%d %H:%M') + tz
 
 
 @app.route('/api/v1/ai/plan', methods=['POST'])
@@ -2212,6 +3035,10 @@ def api_ai_plan():
 
         server_now = datetime.now(_tz.utc).strftime('%A, %Y-%m-%d %H:%M UTC')
         local_today = economy.local_date(u['tz_offset'], g.now)
+        local_now = _student_local_now(data, u['tz_offset'], g.now)
+        # Only the new app knows what to do with commands; older ones send no flag
+        # and get exactly the prompt they always got.
+        agent = data.get('agent') is True or data.get('agent') == 1
 
         is_low_data = (total_mins < 30 and streak_days < 2 and not subjects and not pending)
         is_followup = bool(convo)
@@ -2277,6 +3104,7 @@ def api_ai_plan():
 Time context:
 Account created on: {created_human}{f' (account is {age_days} days old)' if age_days >= 0 else ''}.
 Current server time: {server_now}. The student's local date is {local_today}.
+The student's local date and time right now: {local_now}. Use this for anything involving days, deadlines or times.
 
 The student's current state:
 - Total minutes ever studied: {total_mins}
@@ -2295,12 +3123,18 @@ Hard formatting rules:
 - Always use second person.
 - If you use a quote, it MUST be the final line, alone.
 {quotes_block}{convo_text}{easter_egg}"""
+        if agent:
+            prompt += _agent_prompt_block(study)
 
         for key in (API_ONE, API_TWO):
             if not key:
                 continue
             try:
-                return ok(plan=call_ai(key, prompt))
+                reply = call_ai(key, prompt, agent=agent)
+                if not agent:
+                    return ok(plan=reply)
+                text, actions = split_agent_reply(reply)
+                return ok(plan=text or 'Done — see below.', actions=actions)
             except Exception as exc:
                 app.logger.warning('AI provider failed: %s', exc)
                 continue
