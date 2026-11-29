@@ -25,7 +25,10 @@ SECRET_KEY = os.environ.get('SECRET_KEY')
 
 # Paths the browser gate must never intercept.
 EXEMPT_PREFIXES = ('/api/', '/healthz', '/login', '/vt-', '/session-', '/focus-',
-                   '/classify-productivity')
+                   '/classify-productivity',
+                   # The public Terms and Privacy pages. They have to open for
+                   # anyone, logged in to the console or not — that is the point.
+                   '/legal/')
 
 # ---------------------------------------------------------------------------
 # What may be edited, and within what bounds.
@@ -163,6 +166,10 @@ SHELL = """
 <header>
   <b>VuliStudy Console</b>
   <nav>
+    <a href="{{ url_for('console_reports') }}"
+       class="{{ 'on' if table == 'reports' else '' }}">reports</a>
+    <a href="{{ url_for('console_complaints') }}"
+       class="{{ 'on' if table == 'complaints' else '' }}">complaints</a>
     <a href="{{ url_for('console_suggestions') }}"
        class="{{ 'on' if table == 'suggestions' else '' }}">suggestions</a>
     <a href="{{ url_for('console_errors') }}"
@@ -644,6 +651,259 @@ def register(app):
         finally:
             conn.close()
         return redirect(url_for('console_errors'))
+
+    # =======================================================================
+    # Reports
+    #
+    # Everything shown here comes from the evidence copy taken when the report
+    # was made, not from the live rows — so a message deleted by its author
+    # after being reported is still here to judge.
+    #
+    # Telling the reporter is optional and always generic. They learn that it
+    # was looked at and whether anything was done, never what was done to whom.
+    # =======================================================================
+    REPORT_ACTIONS = {
+        'dismiss':        'No rule broken — dismiss',
+        'actioned':       'Dealt with elsewhere — mark actioned',
+        'delete_message': 'Delete the reported message',
+        'remove_avatar':  "Remove the reported user's picture",
+        'ban_user':       'Ban the reported user',
+    }
+
+    def _report_evidence_html(kind, ev):
+        if kind == 'message':
+            when = time.strftime('%Y-%m-%d %H:%M', time.gmtime(ev.get('sent_at') or 0))
+            return (f'<div class="meta">in chat <b>{_esc(ev.get("chat"))}</b> · sent {when} UTC '
+                    f'by <b>{_esc(ev.get("author"))}</b></div>'
+                    f'<div class="body" style="border-left:3px solid #e08f8f;padding-left:8px">'
+                    f'{_esc(ev.get("message"))}</div>')
+        if kind == 'chat':
+            lines = ''.join(
+                f'<div><b>{_esc(m.get("username"))}</b>: {_esc(m.get("message"))}</div>'
+                for m in (ev.get('last_messages') or []))
+            return (f'<div class="meta">chat <b>{_esc(ev.get("chat"))}</b> · owner '
+                    f'<b>{_esc(ev.get("owner"))}</b> · members: '
+                    f'{_esc(", ".join(ev.get("members") or []))}</div>'
+                    f'<details><summary>last {len(ev.get("last_messages") or [])} messages at the '
+                    f'time of the report</summary><div class="body" style="font-size:12px">'
+                    f'{lines or "(none)"}</div></details>')
+        avatar = ev.get('avatar') or ''
+        img = (f'<img src="{_esc(avatar)}" alt="" style="width:96px;height:96px;'
+               f'border-radius:8px;object-fit:cover;display:block;margin:6px 0">'
+               if avatar.startswith('data:image/') else '<div class="meta">no picture</div>')
+        joined = time.strftime('%Y-%m-%d', time.gmtime(ev.get('joined') or 0))
+        return f'<div class="meta">account <b>{_esc(ev.get("username"))}</b> · joined {joined}</div>{img}'
+
+    @app.route('/console/reports', methods=['GET'])
+    def console_reports():
+        import main as main_mod     # see console_delete_user for why it is here
+        status = request.args.get('status') or 'open'
+        conn = get_db()
+        try:
+            if status == 'all':
+                rows = conn.execute('SELECT * FROM reports ORDER BY id DESC LIMIT 200').fetchall()
+            else:
+                rows = conn.execute('SELECT * FROM reports WHERE status=? ORDER BY id DESC'
+                                    ' LIMIT 200', (status,)).fetchall()
+            counts = {r['status']: r['c'] for r in conn.execute(
+                'SELECT status, COUNT(*) c FROM reports GROUP BY status').fetchall()}
+        finally:
+            conn.close()
+
+        parts = []
+        for key, cls in (('msg', 'ok'), ('err', 'err')):
+            if request.args.get(key):
+                parts.append(f'<div class="msg {cls}">{_esc(request.args[key])}</div>')
+        tabs = ' · '.join(
+            f'<a href="{url_for("console_reports", status=s)}" '
+            f'style="color:{"#f0c674" if s == status else "#8ab4f8"}">{s} '
+            f'({counts.get(s, 0) if s != "all" else sum(counts.values())})</a>'
+            for s in ('open', 'actioned', 'dismissed', 'all'))
+        parts.append(f'<p>{tabs}</p>')
+
+        for r in rows:
+            label, urgent = main_mod.REPORT_CATEGORIES.get(r['category'], (r['category'], False))
+            when = time.strftime('%Y-%m-%d %H:%M', time.gmtime(r['created_at']))
+            try:
+                ev = json.loads(r['evidence'] or '{}')
+            except ValueError:
+                ev = {}
+            options = ''.join(
+                f'<option value="{k}">{_esc(v)}</option>' for k, v in REPORT_ACTIONS.items()
+                if not (k == 'delete_message' and r['kind'] != 'message'))
+            done = (f'<div class="meta">{_esc(r["status"])} · {_esc(r["outcome"])}</div>'
+                    if r['status'] != 'open' else '')
+            parts.append(
+                f'<div class="sg">'
+                f'<div class="meta"><span class="tag {"bug" if urgent else "idea"}">'
+                f'{"URGENT · " if urgent else ""}{_esc(label)}</span> '
+                f'#{r["id"]} · {_esc(r["kind"])} · {when} UTC · reported by '
+                f'<b>{_esc(r["reporter"])}</b> · about <b>{_esc(r["target_user"])}</b></div>'
+                f'{_report_evidence_html(r["kind"], ev)}'
+                + (f'<div class="meta">reporter says: {_esc(r["details"])}</div>' if r['details'] else '')
+                + done +
+                (f'<form method="post" action="{url_for("console_report_act")}">'
+                 f'<input type="hidden" name="id" value="{_esc(r["id"])}">'
+                 f'<div class="row" style="margin-top:6px"><select name="action">{options}</select>'
+                 f'<input name="outcome" placeholder="private note for the record (optional)"></div>'
+                 f'<label class="meta" style="display:block;margin-top:6px">'
+                 f'<input type="checkbox" name="tell" value="1" checked style="width:auto"> '
+                 f'tell the reporter it was looked at (generic message, no details)</label>'
+                 f'<div class="row" style="margin-top:6px"><button>apply</button>'
+                 f'<a href="{url_for("console_table", table="users", q=r["target_user"] or "")}" '
+                 f'style="color:#8ab4f8;font-size:12px">their account →</a></div></form>'
+                 if r['status'] == 'open' else '')
+                + '</div>')
+        if not rows:
+            parts.append('<p class="hint">Nothing here.</p>')
+        return _render('reports', ''.join(parts))
+
+    @app.route('/console/reports/act', methods=['POST'])
+    def console_report_act():
+        rid = (request.form.get('id') or '').strip()
+        action = request.form.get('action') or ''
+        outcome = (request.form.get('outcome') or '').strip()[:500]
+        if action not in REPORT_ACTIONS:
+            return redirect(url_for('console_reports', err='Pick an action.'))
+        now = int(time.time())
+        conn = get_db()
+        try:
+            r = conn.execute("SELECT * FROM reports WHERE id=? AND status='open'",
+                             (rid,)).fetchone()
+            if not r:
+                return redirect(url_for('console_reports', err='No open report with that id.'))
+            target = r['target_user']
+            if action == 'delete_message' and r['message_id']:
+                conn.execute('DELETE FROM chat_messages WHERE id=?', (r['message_id'],))
+            elif action == 'remove_avatar' and target:
+                conn.execute('UPDATE users SET avatar=NULL, avatar_updated=? WHERE username=?',
+                             (now, target))
+            elif action == 'ban_user' and target:
+                conn.execute('UPDATE users SET is_banned=1 WHERE username=?', (target,))
+                # Signed out everywhere, now. The ban is checked at login, so
+                # without this they would carry on until their token expired.
+                conn.execute('DELETE FROM sessions WHERE username=?', (target,))
+            new_status = 'dismissed' if action == 'dismiss' else 'actioned'
+            record = REPORT_ACTIONS[action] + (f' — {outcome}' if outcome else '')
+            # Every other open report about the same message is the same report.
+            if r['message_id']:
+                conn.execute("UPDATE reports SET status=?, outcome=?, reviewed_at=?"
+                             " WHERE message_id=? AND status='open'",
+                             (new_status, record, now, r['message_id']))
+            else:
+                conn.execute('UPDATE reports SET status=?, outcome=?, reviewed_at=? WHERE id=?',
+                             (new_status, record, now, r['id']))
+            if request.form.get('tell'):
+                text = (f'Thanks for your report (#{r["id"]}). I have looked at it and '
+                        + ('taken action.' if new_status == 'actioned'
+                           else 'it did not break the rules, so nothing was changed. '
+                                'You can still block that person from their profile.'))
+                conn.execute('INSERT INTO inbox (username, body, created_at) VALUES (?,?,?)',
+                             (r['reporter'], text, now))
+            _audit(conn, f'report_{action}', target, f'report #{r["id"]} {outcome}'[:200])
+            conn.commit()
+        finally:
+            conn.close()
+        return redirect(url_for('console_reports', msg=f'Report #{rid}: {REPORT_ACTIONS[action]}.'))
+
+    # =======================================================================
+    # Data protection complaints
+    #
+    # Acknowledged automatically when they arrive. What is left for you is
+    # the part the law actually cares about: look into it, write down what
+    # you did, and tell them the outcome. The outcome box sends to their
+    # inbox; the notes box never leaves this page.
+    # =======================================================================
+    @app.route('/console/complaints', methods=['GET'])
+    def console_complaints():
+        import legal
+        conn = get_db()
+        try:
+            rows = conn.execute("SELECT * FROM data_complaints ORDER BY"
+                                " CASE WHEN status='open' THEN 0 ELSE 1 END, id DESC"
+                                ' LIMIT 200').fetchall()
+        finally:
+            conn.close()
+        now = int(time.time())
+        parts = []
+        for key, cls in (('msg', 'ok'), ('err', 'err')):
+            if request.args.get(key):
+                parts.append(f'<div class="msg {cls}">{_esc(request.args[key])}</div>')
+
+        # Whether the Terms are live, and if not, exactly what is stopping them.
+        st = legal.status()
+        for name, title in (('terms', 'Terms of Use'), ('privacy', 'Privacy Notice')):
+            s = st[name]
+            if not s['present']:
+                parts.append(f'<div class="msg err">{title}: file missing from legal/.</div>')
+            elif s['published']:
+                parts.append(f'<div class="msg ok">{title} version {_esc(s["version"])} is live '
+                             f'and being shown at signup.</div>')
+            else:
+                parts.append(f'<div class="msg err">{title} is NOT live yet. Still to fill in: '
+                             f'{_esc("; ".join(s["holes"]))}</div>')
+
+        for r in rows:
+            age = (now - r['created_at']) // 86400
+            when = time.strftime('%Y-%m-%d %H:%M', time.gmtime(r['created_at']))
+            is_open = r['status'] == 'open'
+            parts.append(
+                f'<div class="sg">'
+                f'<div class="meta"><span class="tag {"bug" if is_open else "general"}">'
+                f'DP-{r["id"]} · {_esc(r["status"])}</span> '
+                f'<b>{_esc(r["username"])}</b> · {when} UTC · {age} day(s) ago · '
+                f'acknowledged automatically</div>'
+                f'<div class="body">{_esc(r["body"])}</div>'
+                f'<div class="meta">contact: {_esc(r["contact"]) or "in-app inbox only"}</div>'
+                + (f'<div class="meta">outcome sent: {_esc(r["outcome"])}</div>' if r['outcome'] else '')
+                + f'<form method="post" action="{url_for("console_complaint_update")}">'
+                f'<input type="hidden" name="id" value="{_esc(r["id"])}">'
+                f'<textarea name="notes" placeholder="Private notes: what you checked, what you found">'
+                f'{_esc(r["notes"])}</textarea>'
+                + (f'<textarea name="outcome" placeholder="Outcome for {_esc(r["username"])} — '
+                   f'sent to their inbox. Say what you found and what you did."></textarea>'
+                   f'<label class="meta" style="display:block;margin-top:6px">'
+                   f'<input type="checkbox" name="close" value="1" style="width:auto"> '
+                   f'close it (send the outcome first)</label>' if is_open else '')
+                + '<div class="row" style="margin-top:6px"><button>save</button></div></form></div>')
+        if not rows:
+            parts.append('<p class="hint">No data protection complaints.</p>')
+        return _render('complaints', ''.join(parts))
+
+    @app.route('/console/complaints/update', methods=['POST'])
+    def console_complaint_update():
+        import main as main_mod
+        cid = (request.form.get('id') or '').strip()
+        notes = (request.form.get('notes') or '').strip()[:4000]
+        outcome = (request.form.get('outcome') or '').strip()[:1500]
+        close = bool(request.form.get('close'))
+        if close and not outcome:
+            return redirect(url_for('console_complaints',
+                                    err='Write the outcome before closing — they are owed one.'))
+        now = int(time.time())
+        conn = get_db()
+        try:
+            r = conn.execute('SELECT * FROM data_complaints WHERE id=?', (cid,)).fetchone()
+            if not r:
+                return redirect(url_for('console_complaints', err='No such complaint.'))
+            conn.execute('UPDATE data_complaints SET notes=? WHERE id=?', (notes, cid))
+            if outcome and r['username']:
+                conn.execute('INSERT INTO inbox (username, body, created_at) VALUES (?,?,?)',
+                             (r['username'],
+                              f'About your data protection complaint DP-{r["id"]}: {outcome}\n\n'
+                              'If you are not happy with this, you can complain to the '
+                              f'Information Commissioner\'s Office: {main_mod.ICO_COMPLAINT_URL}',
+                              now))
+                conn.execute('UPDATE data_complaints SET outcome=? WHERE id=?', (outcome, cid))
+            if close:
+                conn.execute("UPDATE data_complaints SET status='closed', closed_at=? WHERE id=?",
+                             (now, cid))
+            _audit(conn, 'complaint_update', r['username'],
+                   f'DP-{r["id"]}{" closed" if close else ""}')
+            conn.commit()
+        finally:
+            conn.close()
+        return redirect(url_for('console_complaints', msg=f'DP-{cid} saved.'))
 
     @app.route('/console/ops/delete-user', methods=['POST'])
     def console_delete_user():
