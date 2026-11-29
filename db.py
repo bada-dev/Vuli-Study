@@ -525,6 +525,60 @@ SCHEMA = [
         note       TEXT DEFAULT '',
         created_at BIGINT DEFAULT 0
     )''',
+
+    # Reports from the Report button. The Terms promise one exists, and the
+    # Online Safety Act expects a way to complain about content, so this is
+    # not optional once anyone else can read what a user writes.
+    #
+    # evidence is a COPY taken at the moment of reporting. If it pointed at the
+    # live message instead, the person being reported could delete it before
+    # anyone looked, and the report would arrive empty.
+    '''CREATE TABLE IF NOT EXISTS reports (
+        id          BIGSERIAL PRIMARY KEY,
+        reporter    TEXT NOT NULL,
+        target_user TEXT,
+        kind        TEXT NOT NULL,
+        category    TEXT NOT NULL,
+        chat_id     TEXT,
+        message_id  BIGINT,
+        evidence    TEXT,
+        details     TEXT DEFAULT '',
+        status      TEXT DEFAULT 'open',
+        outcome     TEXT DEFAULT '',
+        created_at  BIGINT NOT NULL,
+        reviewed_at BIGINT DEFAULT 0
+    )''',
+    # One row per "I don't want to hear from this person". Directional on
+    # purpose: blocking someone says nothing about whether they blocked you.
+    '''CREATE TABLE IF NOT EXISTS blocks (
+        blocker    TEXT NOT NULL,
+        blocked    TEXT NOT NULL,
+        created_at BIGINT NOT NULL,
+        PRIMARY KEY (blocker, blocked)
+    )''',
+    # Data protection complaints (Data (Use and Access) Act 2025). Separate from
+    # suggestions because the law attaches duties to these — acknowledge, look
+    # into it, say what happened — and they need a record that outlives the
+    # account they came from.
+    '''CREATE TABLE IF NOT EXISTS data_complaints (
+        id              BIGSERIAL PRIMARY KEY,
+        username        TEXT,
+        contact         TEXT DEFAULT '',
+        body            TEXT NOT NULL,
+        status          TEXT DEFAULT 'open',
+        outcome         TEXT DEFAULT '',
+        notes           TEXT DEFAULT '',
+        created_at      BIGINT NOT NULL,
+        acknowledged_at BIGINT DEFAULT 0,
+        closed_at       BIGINT DEFAULT 0
+    )''',
+    # Usernames of banned accounts, kept after the account itself is deleted.
+    # Without this, deleting a banned account frees the name and the same
+    # person signs straight back up under it.
+    '''CREATE TABLE IF NOT EXISTS banned_names (
+        username  TEXT PRIMARY KEY,
+        banned_at BIGINT NOT NULL
+    )''',
 ]
 
 INDEXES = [
@@ -541,6 +595,10 @@ INDEXES = [
     'CREATE INDEX IF NOT EXISTS idx_sugg_undelivered ON suggestions(delivered, id)',
     'CREATE INDEX IF NOT EXISTS idx_errors_at ON app_errors(created_at)',
     'CREATE INDEX IF NOT EXISTS idx_manual_user_day ON manual_study(username, day)',
+    'CREATE INDEX IF NOT EXISTS idx_reports_status ON reports(status, created_at)',
+    'CREATE INDEX IF NOT EXISTS idx_blocks_blocked ON blocks(blocked)',
+    'CREATE INDEX IF NOT EXISTS idx_complaints_status ON data_complaints(status, created_at)',
+    'CREATE INDEX IF NOT EXISTS idx_msgs_time ON chat_messages(timestamp)',
 ]
 
 # Columns added after the first Postgres deploy. Adding a column to a live table
@@ -548,6 +606,15 @@ INDEXES = [
 MIGRATIONS = [
     "ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar TEXT",
     "ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_updated BIGINT DEFAULT 0",
+    # What they agreed to and when. Recorded against the account because "we
+    # showed a checkbox" proves nothing; "this account accepted version 1.0 at
+    # this second" does.
+    "ALTER TABLE users ADD COLUMN IF NOT EXISTS terms_version TEXT DEFAULT ''",
+    "ALTER TABLE users ADD COLUMN IF NOT EXISTS terms_accepted_at BIGINT DEFAULT 0",
+    "ALTER TABLE users ADD COLUMN IF NOT EXISTS age_confirmed_at BIGINT DEFAULT 0",
+    # Children's Code: high privacy by default. The global boards only show
+    # people who chose to be on them. Friends still see each other regardless.
+    "ALTER TABLE users ADD COLUMN IF NOT EXISTS show_global INTEGER DEFAULT 0",
 ]
 
 
